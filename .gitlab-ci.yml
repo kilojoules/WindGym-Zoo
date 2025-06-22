@@ -1,0 +1,67 @@
+# .gitlab-ci.yml in the WindGym-Zoo repository
+# This file needs to be created in the root of your WindGym-Zoo project
+
+default:
+  image: ghcr.io/prefix-dev/pixi:latest # Or a custom image with Jupyter/nbconvert
+  tags:
+    - linux # Specify your GitLab Runner tags
+
+stages:
+  - generate_assets
+  - deploy_pages
+
+# Define rules for scheduled job execution
+.scheduled_rules: &scheduled_rules
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" # Run nightly/scheduled
+    - if: $CI_PIPELINE_SOURCE == "web" # For manual runs from UI
+      when: manual
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH # Allow on main branch for direct testing, but prioritize schedule
+      when: manual # Change to 'on_success' or 'always' for main branch if you want it to always run on commit. 'manual' for controlled testing.
+    - when: never # Don't run on merge requests by default
+
+generate_and_publish_leaderboard:
+  stage: generate_assets
+  script:
+    - echo "Setting up environment and cloning WindGym core library..."
+    - pixi install # Installs WindGym-Zoo's dependencies, including WindGym itself (from git)
+    # Assuming WindGym-Zoo's pyproject.toml already has `windgym = { git = "https://gitlab.windenergy.dtu.dk/sys/windgym.git", rev = "main" }`
+    # No need for explicit `git clone ../windgym_core` if pixi handles it.
+
+    - echo "Generating WindGym configuration for evaluation..."
+    - pixi run python scripts/generate_config.py --nx 2 --ny 1 --template configs/N_turbines_most_sensors.yaml --output configs/2_turbines_most_sensors.yaml
+
+    - echo "Executing leaderboard report notebook and generating assets..."
+    # Create a directory to output assets into the 'public' folder for GitLab Pages
+    - mkdir -p public/leaderboard/assets/
+    # Execute the notebook and output markdown and associated files to 'public/leaderboard/'
+    # `--output-dir` sets the target directory. `--output` sets the base name of the output files.
+    - pixi run jupyter nbconvert --to markdown --execute benchmarks/leaderboard_report.ipynb --output-dir public/leaderboard/ --output index --allow-errors # Or 'leaderboard'
+    # The `--output index` will create public/leaderboard/index.md and public/leaderboard/index_files/
+
+    - echo "Copying additional plots/CSVs from scripts/eval_leaderboard.py results if any..."
+    # Your eval_leaderboard.py might save plots and CSVs to 'results/'
+    # Ensure eval_leaderboard.py saves to a temp location, then copy
+    - mkdir -p temp_results/
+    - pixi run python scripts/eval_leaderboard.py --config-name 2_turbines_most_sensors --configs-dir configs/ --agents-dir agents/ --out-dir temp_results/ --n-episodes 3
+    - cp -r temp_results/* public/leaderboard/assets/ # Copy all generated plots/CSVs to the Pages assets folder
+
+  artifacts:
+    paths:
+      - public # Crucial for GitLab Pages to publish this directory
+    expire_in: 1 day # Set a reasonable expiry for build artifacts if you're not using pages for direct viewing
+  <<: *scheduled_rules # Apply the scheduled rules
+
+pages: # This job name is special for GitLab Pages
+  stage: deploy_pages
+  script:
+    - echo "GitLab Pages deployment handled by the 'artifacts' from generate_assets stage. This script is often empty or for custom static serving setups."
+  # The artifacts from 'generate_and_publish_leaderboard' job will be picked up by Pages.
+  # You can have this 'pages' job to simply ensure the 'public' directory is available.
+  # No need to move artifacts here if 'public' is already generated in the previous stage and declared in its artifacts.
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH # Only deploy the main branch to GitLab Pages
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual # Manual trigger for the deploy stage itself if needed
+    - when: never
